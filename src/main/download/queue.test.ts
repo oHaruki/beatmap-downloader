@@ -65,6 +65,33 @@ describe("download queue", () => {
     }
   });
 
+  it("downloads as many maps at once as configured", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "beatmap-queue-parallel-"));
+    let active = 0;
+    let peak = 0;
+    try {
+      await runDownloadQueue({
+        jobs: Array.from({ length: 6 }, (_, index) => ({ beatmapsetId: index + 1, fileName: "Map" })),
+        outDir: directory,
+        force: false,
+        installedIds: [],
+        parallel: 2,
+        onProgress: () => undefined,
+      }, {
+        download: async (_id, destination) => {
+          peak = Math.max(peak, ++active);
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          await fs.writeFile(destination, "PK archive");
+          active--;
+          return { mirror: "mirror.test" };
+        },
+      });
+      assert.equal(peak, 2);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("removes Windows-invalid file-name characters", () => {
     assert.equal(safeFileName('Artist: Song?*.'), "Artist_ Song__");
   });

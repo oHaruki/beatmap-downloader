@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { IconClose } from "./icons";
 import type { OsuFolderSelection, OsuFolderSettings } from "@shared/types";
 import { MIRRORS, type MirrorId } from "@shared/mirrors";
+import { MAX_PARALLEL_DOWNLOADS } from "@shared/parallel-downloads";
 
 interface Props {
   onClose: () => void;
@@ -27,6 +28,7 @@ export function SettingsModal({ onClose, onSaved, firstRun, downloading, onFolde
   const [folderMessage, setFolderMessage] = useState("");
   const [folderError, setFolderError] = useState("");
   const [disabledMirrors, setDisabledMirrors] = useState<MirrorId[] | null>(null);
+  const [parallel, setParallel] = useState<number | null>(null);
   const [mirrorSaving, setMirrorSaving] = useState(false);
   const [mirrorError, setMirrorError] = useState("");
 
@@ -37,8 +39,10 @@ export function SettingsModal({ onClose, onSaved, firstRun, downloading, onFolde
       setFolder(selection);
     }).catch(() => setFolderError("Could not read osu! folder preferences."))
       .finally(() => setFolderLoading(false));
-    void window.api.getDisabledMirrors().then(setDisabledMirrors)
-      .catch(() => setMirrorError("Could not read mirror settings."));
+    void Promise.all([window.api.getDisabledMirrors(), window.api.getParallelDownloads()]).then(([mirrors, count]) => {
+      setDisabledMirrors(mirrors);
+      setParallel(count);
+    }).catch(() => setMirrorError("Could not read download settings."));
     void window.api.getCredentialSettings().then((settings) => {
       setClientId(settings.clientId);
       setHasSecret(settings.hasSecret);
@@ -59,10 +63,10 @@ export function SettingsModal({ onClose, onSaved, firstRun, downloading, onFolde
     finally { setFolderSaving(false); }
   }
 
-  async function toggleMirror(id: MirrorId, enabled: boolean): Promise<void> {
+  async function saveDownloadSetting(save: () => Promise<void>): Promise<void> {
     setMirrorSaving(true); setMirrorError("");
-    try { setDisabledMirrors(await window.api.setMirrorEnabled(id, enabled)); }
-    catch (error) { setMirrorError(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") : "Could not save mirror settings."); }
+    try { await save(); }
+    catch (error) { setMirrorError(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, "") : "Could not save download settings."); }
     finally { setMirrorSaving(false); }
   }
 
@@ -182,7 +186,7 @@ export function SettingsModal({ onClose, onSaved, firstRun, downloading, onFolde
         </div>
 
         <section className="mirror-settings" aria-labelledby="mirror-settings-title">
-          <strong id="mirror-settings-title" className="modal-section-title">Download mirrors</strong>
+          <strong id="mirror-settings-title" className="modal-section-title">Downloads</strong>
           <div className="mirror-options">
             {MIRRORS.map((mirror) => {
               const enabled = disabledMirrors !== null && !disabledMirrors.includes(mirror.id);
@@ -193,7 +197,7 @@ export function SettingsModal({ onClose, onSaved, firstRun, downloading, onFolde
                     type="checkbox"
                     checked={enabled}
                     disabled={downloading || disabledMirrors === null || mirrorSaving || lastEnabled}
-                    onChange={(e) => void toggleMirror(mirror.id, e.target.checked)}
+                    onChange={(e) => { const enabled = e.target.checked; void saveDownloadSetting(async () => setDisabledMirrors(await window.api.setMirrorEnabled(mirror.id, enabled))); }}
                   />
                   {mirror.name}
                 </label>
@@ -201,8 +205,21 @@ export function SettingsModal({ onClose, onSaved, firstRun, downloading, onFolde
             })}
           </div>
           <p className="modal-note">
-            Each map is tried on the enabled mirrors from left to right until one has it. Turning off a mirror that is down or slow for you skips the wait on it. At least one has to stay on.
-            {downloading && " Mirrors can be changed once the current batch is done."}
+            Each map is tried on the enabled mirrors from left to right until one has it. Mirrors that are down or keep missing maps are moved to the back for a few minutes. At least one has to stay on.
+          </p>
+          <label className="parallel-setting">
+            Maps to download at the same time
+            <select
+              value={parallel ?? ""}
+              disabled={downloading || parallel === null || mirrorSaving}
+              onChange={(e) => { const count = Number(e.target.value); void saveDownloadSetting(async () => setParallel(await window.api.setParallelDownloads(count))); }}
+            >
+              {Array.from({ length: MAX_PARALLEL_DOWNLOADS }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}
+            </select>
+          </label>
+          <p className="modal-note">
+            Higher is faster for big batches, but mirrors may rate limit you sooner.
+            {downloading && " Download settings can be changed once the current batch is done."}
           </p>
           {mirrorError && <p className="error-text" role="alert">{mirrorError}</p>}
         </section>

@@ -149,6 +149,8 @@ export interface RendererApi {
   getDisabledMirrors: () => Promise<MirrorId[]>;
   /** Resolves to the mirrors that are switched off after the change. */
   setMirrorEnabled: (id: MirrorId, enabled: boolean) => Promise<MirrorId[]>;
+  getParallelDownloads: () => Promise<number>;
+  setParallelDownloads: (value: number) => Promise<number>;
   startDownload: (
     jobs: DownloadJob[],
     outDir: string,

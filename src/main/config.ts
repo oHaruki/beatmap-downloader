@@ -6,6 +6,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { displayPath, isMissingFile, isRecord, writeJsonAtomic } from "./json-file";
 import { parseDisabledMirrors, type MirrorId } from "../shared/mirrors";
+import { DEFAULT_PARALLEL_DOWNLOADS, isParallelDownloads } from "../shared/parallel-downloads";
 import { parseSearchFilters, validateSearchFilters } from "../shared/search-filters";
 import type { SearchPreset } from "../shared/types";
 
@@ -16,6 +17,7 @@ export interface AppConfig {
   autoImportEnabled: boolean;
   searchPresets: SearchPreset[];
   disabledMirrors: MirrorId[];
+  parallelDownloads: number;
 }
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -25,6 +27,7 @@ const DEFAULT_CONFIG: AppConfig = {
   autoImportEnabled: false,
   searchPresets: [],
   disabledMirrors: [],
+  parallelDownloads: DEFAULT_PARALLEL_DOWNLOADS,
 };
 
 function configDir(): string {
@@ -63,6 +66,9 @@ export function parseAppConfig(value: unknown): AppConfig {
         ? value["autoImportEnabled"]
         : DEFAULT_CONFIG.autoImportEnabled,
     disabledMirrors: parseDisabledMirrors(value["disabledMirrors"]),
+    parallelDownloads: isParallelDownloads(value["parallelDownloads"])
+      ? value["parallelDownloads"]
+      : DEFAULT_CONFIG.parallelDownloads,
   };
 }
 

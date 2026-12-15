@@ -2,9 +2,9 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { DownloadJob, DownloadProgressEvent } from "@shared/types";
 import { downloadFromMirrorToFile, type MirrorDownloadOptions } from "./mirror";
+import { DEFAULT_PARALLEL_DOWNLOADS } from "../../shared/parallel-downloads";
 import { listDownloadedIds, recordDownload } from "./manifest";
 
-const CONCURRENCY = 3;
 const STAGGER_MS = 250;
 const INVALID_CHARS = /[<>:"/\\|?*\x00-\x1f]/g;
 
@@ -13,6 +13,8 @@ export interface DownloadQueueOptions {
   outDir: string;
   force: boolean;
   installedIds: number[];
+  /** How many maps to download at the same time. */
+  parallel?: number;
   signal?: AbortSignal;
   onProgress: (event: DownloadProgressEvent) => void;
   onImported?: (filePath: string, beatmapsetId: number) => Promise<string | undefined>;
@@ -91,7 +93,7 @@ export async function runDownloadQueue(
     options.onProgress({ beatmapsetId: job.beatmapsetId, status: "queued" });
   }
 
-  await runPool(jobs, CONCURRENCY, async (job) => {
+  await runPool(jobs, options.parallel ?? DEFAULT_PARALLEL_DOWNLOADS, async (job) => {
     if (options.signal?.aborted) {
       options.onProgress({ beatmapsetId: job.beatmapsetId, status: "cancelled" });
       return;

@@ -49,6 +49,8 @@ const api: RendererApi = {
   cancelLinkLookup: () => ipcRenderer.invoke("cancel-link-lookup"),
   getDisabledMirrors: () => ipcRenderer.invoke("get-disabled-mirrors"),
   setMirrorEnabled: (id, enabled) => ipcRenderer.invoke("set-mirror-enabled", id, enabled),
+  getParallelDownloads: () => ipcRenderer.invoke("get-parallel-downloads"),
+  setParallelDownloads: (value) => ipcRenderer.invoke("set-parallel-downloads", value),
 
   startDownload: (
     jobs: DownloadJob[],

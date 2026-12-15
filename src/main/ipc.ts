@@ -4,6 +4,7 @@ import path from "node:path";
 import type { DownloadJob, DownloadProgressEvent, OsuFolderSelection } from "@shared/types";
 import { parseSearchFilters, validateSearchFilters } from "@shared/search-filters";
 import { enabledMirrorTemplates, isMirrorId, parseDisabledMirrors } from "@shared/mirrors";
+import { isParallelDownloads } from "@shared/parallel-downloads";
 import { isBareIdKind, MAX_LINK_TEXT_LENGTH, parseBeatmapLinks } from "@shared/beatmap-links";
 import {
   hasApiCredentials,
@@ -259,6 +260,13 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): void
     return (await saveConfig({ disabledMirrors: disabled })).disabledMirrors;
   });
 
+  ipcMain.handle("get-parallel-downloads", async () => (await loadConfig()).parallelDownloads);
+  ipcMain.handle("set-parallel-downloads", async (_event, value: unknown) => {
+    if (activeDownloadController) throw new Error("Wait for the current download batch to finish.");
+    if (!isParallelDownloads(value)) throw new TypeError("Parallel downloads setting is invalid.");
+    return (await saveConfig({ parallelDownloads: value })).parallelDownloads;
+  });
+
   ipcMain.handle("has-api-credentials", () => hasApiCredentials());
   ipcMain.handle("get-credential-settings", () => getCredentialSettings());
   ipcMain.handle("forget-api-credentials", async () => { await forgetCredentials(); resetTokenCache(); });
@@ -358,6 +366,7 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): void
           outDir,
           force: forceValue,
           installedIds,
+          parallel: config.parallelDownloads,
           signal: controller.signal,
           onProgress(progress: DownloadProgressEvent) {
             win?.webContents.send("download-progress", progress);

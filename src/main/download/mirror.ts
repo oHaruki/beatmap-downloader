@@ -7,7 +7,17 @@ const DEFAULT_MIRRORS = enabledMirrorTemplates([]);
 
 // Bump alongside package.json on every release.
 const USER_AGENT = "beatmap-downloader/0.5.1 (+https://github.com/oHaruki/beatmap-downloader)";
-const REQUEST_TIMEOUT_MS = 120_000;
+// A mirror that sends nothing for this long is treated as stuck. The overall
+// limit is generous because parallel downloads share the connection.
+const IDLE_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 5 * 60_000;
+const DEMOTION_MS = 5 * 60_000;
+const BLOCKED_MS = 10 * 60_000;
+const MAX_RATE_LIMIT_MS = 60 * 60_000;
+// Waiting holds up a download slot, so longer rate limits fail the map instead
+// and leave it for a retry.
+const MAX_WAIT_MS = 60_000;
+const MISSES_BEFORE_DEMOTION = 5;
 const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024;
 
 export interface MirrorDownloadResult {
@@ -30,9 +40,37 @@ export interface MirrorDownloadDeps {
   mirrors?: readonly string[];
   now?: () => number;
   wait?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
+  idleTimeoutMs?: number;
 }
 
-const mirrorCooldownUntil = new Map<string, number>();
+/** What earlier maps taught us about a mirror, shared by the whole batch. */
+interface MirrorHealth {
+  /** Rate limited: not asked before this time, but worth a short wait. */
+  limitedUntil: number;
+  /** Refusing us (401/403): not asked before this time, and not waited for. */
+  blockedUntil: number;
+  /** Down, stuck or missing everything: only asked after the other mirrors. */
+  demotedUntil: number;
+  /** Maps in a row this mirror answered without a file. */
+  misses: number;
+}
+
+const mirrorHealth = new Map<string, MirrorHealth>();
+
+function healthOf(template: string): MirrorHealth {
+  let health = mirrorHealth.get(template);
+  if (!health) {
+    health = { limitedUntil: 0, blockedUntil: 0, demotedUntil: 0, misses: 0 };
+    mirrorHealth.set(template, health);
+  }
+  return health;
+}
+
+/** Cascade order, with the mirrors that are currently struggling moved to the end. */
+function byHealth(mirrors: readonly string[], now: number): string[] {
+  const demoted = (template: string): boolean => now < healthOf(template).demotedUntil;
+  return [...mirrors.filter((m) => !demoted(m)), ...mirrors.filter(demoted)];
+}
 
 function abortError(): Error {
   const error = new Error("Download cancelled");
@@ -44,9 +82,29 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw abortError();
 }
 
-function combinedSignal(signal: AbortSignal | undefined): AbortSignal {
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+interface RequestGuard {
+  signal: AbortSignal;
+  /** Restarts the idle timer; called whenever the mirror sends something. */
+  touch: () => void;
+  stop: () => void;
+}
+
+function guardRequest(signal: AbortSignal | undefined, idleTimeoutMs: number): RequestGuard {
+  const controller = new AbortController();
+  const giveUp = (): void => controller.abort(new Error("mirror stopped responding"));
+  const overall = setTimeout(giveUp, REQUEST_TIMEOUT_MS);
+  let idle = setTimeout(giveUp, idleTimeoutMs);
+  return {
+    signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+    touch() {
+      clearTimeout(idle);
+      idle = setTimeout(giveUp, idleTimeoutMs);
+    },
+    stop() {
+      clearTimeout(overall);
+      clearTimeout(idle);
+    },
+  };
 }
 
 function responseLength(response: Response): number | null {
@@ -65,7 +123,7 @@ function retryAfterMs(response: Response, now: number): number {
 
   const seconds = Number(header);
   const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - now;
-  return Number.isFinite(delay) ? Math.max(1_000, Math.min(delay, 5 * 60_000)) : 5_000;
+  return Number.isFinite(delay) ? Math.max(1_000, Math.min(delay, MAX_RATE_LIMIT_MS)) : 5_000;
 }
 
 function describeNonZip(data: Uint8Array): string {
@@ -77,6 +135,7 @@ async function writeResponseToFile(
   response: Response,
   destination: string,
   options: MirrorDownloadOptions,
+  onData: () => void,
 ): Promise<number> {
   const total = responseLength(response);
   if (total !== null && total > MAX_DOWNLOAD_BYTES) {
@@ -97,6 +156,7 @@ async function writeResponseToFile(
       const { done, value } = await reader.read();
       if (done) break;
       if (!value?.byteLength) continue;
+      onData();
 
       received += value.byteLength;
       if (received > MAX_DOWNLOAD_BYTES) {
@@ -138,63 +198,93 @@ export async function downloadFromMirrorToFile(
   const fetchRequest = deps.fetch ?? fetch;
   const mirrors = deps.mirrors ?? DEFAULT_MIRRORS;
   const now = deps.now ?? Date.now;
-  let lastError: Error | null = null;
   const wait = deps.wait ?? ((ms, signal) => delay(ms, undefined, { signal }));
+  const idleTimeoutMs = deps.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
+  // Mirrors that already failed for this map; only rate limits are worth a retry.
+  const failed = new Set<string>();
+  let lastError: Error | null = null;
+
   // Retry temporary rate limits at most three times per file.
   for (let attempt = 0; attempt <= 3; attempt++) {
-    let soonestCooldown: number | null = null;
+    let soonestRetry: number | null = null;
+    let soonestHost = "";
 
-    for (const template of mirrors) {
+    for (const template of byHealth(mirrors, now())) {
       throwIfAborted(options.signal);
-      const coolingUntil = mirrorCooldownUntil.get(template);
-      if (coolingUntil && now() < coolingUntil) {
-        soonestCooldown = Math.min(soonestCooldown ?? coolingUntil, coolingUntil);
+      if (failed.has(template)) continue;
+      const health = healthOf(template);
+      const url = template.replace("{id}", String(beatmapsetId));
+      const { hostname } = new URL(url);
+      if (now() < health.blockedUntil) {
+        lastError ??= new Error(`${hostname} is refusing downloads right now`);
+        continue;
+      }
+      if (now() < health.limitedUntil) {
+        if (soonestRetry === null || health.limitedUntil < soonestRetry) {
+          soonestRetry = health.limitedUntil;
+          soonestHost = hostname;
+        }
+        lastError ??= new Error(`${hostname} is rate limiting downloads`);
         continue;
       }
 
-      const url = template.replace("{id}", String(beatmapsetId));
+      const guard = guardRequest(options.signal, idleTimeoutMs);
       try {
         const response = await fetchRequest(url, {
           headers: { "User-Agent": USER_AGENT },
-          signal: combinedSignal(options.signal),
+          signal: guard.signal,
         });
-        if (response.status === 429) {
-          mirrorCooldownUntil.set(template, now() + retryAfterMs(response, now()));
-          soonestCooldown = Math.min(soonestCooldown ?? Infinity, mirrorCooldownUntil.get(template)!);
-          await response.body?.cancel();
-          lastError = new Error(`${new URL(url).hostname} returned HTTP 429`);
-          continue;
-        }
-        if (response.status === 401 || response.status === 403) {
-          await response.body?.cancel();
-          mirrorCooldownUntil.set(template, now() + 10 * 60_000);
-          lastError = new Error(`${new URL(url).hostname} returned HTTP ${response.status}`);
-          continue;
-        }
+        guard.touch();
         if (!response.ok) {
           await response.body?.cancel();
-          lastError = new Error(`${new URL(url).hostname} returned HTTP ${response.status}`);
+          lastError = new Error(`${hostname} returned HTTP ${response.status}`);
+          if (response.status === 429) {
+            health.limitedUntil = now() + retryAfterMs(response, now());
+            if (soonestRetry === null || health.limitedUntil < soonestRetry) {
+              soonestRetry = health.limitedUntil;
+              soonestHost = hostname;
+            }
+            continue;
+          }
+          failed.add(template);
+          if (response.status === 401 || response.status === 403) {
+            health.blockedUntil = now() + BLOCKED_MS;
+          } else if (++health.misses >= MISSES_BEFORE_DEMOTION) {
+            // One missing map is normal. Several in a row means the mirror is
+            // broken, and asking it first only slows every map down.
+            health.demotedUntil = now() + DEMOTION_MS;
+          }
           continue;
         }
 
         await fs.rm(destination, { force: true });
-        const bytesDownloaded = await writeResponseToFile(response, destination, options);
+        const bytesDownloaded = await writeResponseToFile(response, destination, options, guard.touch);
+        guard.stop();
         try { await validateArchive(destination, options.signal); }
         catch (error) { throw new Error(`not a zip (${error instanceof Error ? error.message : error})`); }
         throwIfAborted(options.signal);
-        return { bytesDownloaded, mirror: new URL(url).hostname };
+        health.misses = 0;
+        health.demotedUntil = 0;
+        return { bytesDownloaded, mirror: hostname };
       } catch (error) {
         await fs.rm(destination, { force: true }).catch(() => undefined);
         if (options.signal?.aborted) throw abortError();
         lastError = error instanceof Error ? error : new Error(String(error));
-        if (lastError.message.startsWith("not a zip")) {
-          mirrorCooldownUntil.set(template, now() + 30_000);
-        }
+        failed.add(template);
+        // A bad archive may just be this map; an unreachable or stuck mirror
+        // would cost every following map the same timeout.
+        health.demotedUntil = now() + (lastError.message.startsWith("not a zip") ? 30_000 : DEMOTION_MS);
+      } finally {
+        guard.stop();
       }
     }
 
-    if (soonestCooldown === null || attempt === 3) break;
-    const remaining = Math.max(1, soonestCooldown - now());
+    if (soonestRetry === null || attempt === 3) break;
+    const remaining = Math.max(1, soonestRetry - now());
+    if (remaining > MAX_WAIT_MS) {
+      const minutes = Math.ceil(remaining / 60_000);
+      throw new Error(`not available elsewhere right now and ${soonestHost} is rate limited, retry in ${minutes} min`);
+    }
     options.onWaiting?.(Math.ceil(remaining / 1000));
     await wait(remaining, options.signal);
   }
