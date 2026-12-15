@@ -6,7 +6,7 @@ import { validateArchive } from "./validate-archive";
 const DEFAULT_MIRRORS = enabledMirrorTemplates([]);
 
 // Bump alongside package.json on every release.
-const USER_AGENT = "beatmap-downloader/0.5.1 (+https://github.com/oHaruki/beatmap-downloader)";
+const USER_AGENT = "beatmap-downloader/0.6.0 (+https://github.com/oHaruki/beatmap-downloader)";
 // A mirror that sends nothing for this long is treated as stuck. The overall
 // limit is generous because parallel downloads share the connection.
 const IDLE_TIMEOUT_MS = 30_000;
