@@ -107,11 +107,13 @@ renderer processes, runs the test suite, and verifies a production build.
   direct downloads. Files are streamed to temporary `.part` files and only
   moved into place after validation, so an interrupted download cannot look
   complete. Validation checks ZIP entries, decompression sizes, and CRC checksums,
-  requires a nonempty `.osu` entry, and limits expanded content to 4 GB. Mirror
-  cooldowns are waited out with up to three retries per file; Cancel also stops
-  these waits. Failed or cancelled items can be retried from the download panel.
-  Mirrors can be switched off under **Settings > Download mirrors**. All of
-  them are on by default and at least one has to stay on.
+  requires a nonempty `.osu` entry, and limits expanded content to 4 GB. Rate
+  limits of up to a minute are waited out with up to three retries per file; Cancel also stops
+  these waits. A mirror that is down, stuck, or keeps missing maps is only tried
+  after the others for a few minutes. Failed or cancelled items can be retried from the download panel.
+  Mirrors can be switched off under **Settings > Downloads**. All of
+  them are on by default and at least one has to stay on. The same section sets
+  how many maps download at the same time, from 1 to 10 (3 by default).
 - Choose the osu! installation folder that contains `osu!.exe`; the app resolves
   its configured `Songs` directory automatically for ownership checks and
   imports. Maps you already have are detected and skipped automatically.

@@ -130,4 +130,117 @@ describe("downloadFromMirrorToFile", () => {
      await assert.rejects(fs.stat(destination), { code: "ENOENT" });
    }));
 
+  it("asks an unreachable mirror last until it has had time to recover", () =>
+    withDestination(async (destination) => {
+      let now = 0;
+      let requested: string[] = [];
+      const deps = {
+        mirrors: ["https://down.test/{id}", "https://up.test/{id}"],
+        now: () => now,
+        fetch: async (input: unknown) => {
+          const { hostname } = new URL(String(input));
+          requested.push(hostname);
+          if (hostname === "down.test") throw new TypeError("fetch failed");
+          return new Response(archive);
+        },
+      };
+      await downloadFromMirrorToFile(1, destination, {}, deps);
+      assert.deepEqual(requested, ["down.test", "up.test"]);
+      requested = [];
+      await downloadFromMirrorToFile(2, destination, {}, deps);
+      assert.deepEqual(requested, ["up.test"]);
+      requested = [];
+      now += 5 * 60_000;
+      await downloadFromMirrorToFile(3, destination, {}, deps);
+      assert.deepEqual(requested, ["down.test", "up.test"]);
+    }));
+
+  it("still asks a demoted mirror when no other mirror has the map", () =>
+    withDestination(async (destination) => {
+      let down = true;
+      const deps = {
+        mirrors: ["https://recovering.test/{id}", "https://incomplete.test/{id}"],
+        fetch: async (input: unknown) => {
+          if (String(input).includes("incomplete.test")) return new Response("", { status: 404 });
+          if (down) throw new TypeError("fetch failed");
+          return new Response(archive);
+        },
+      };
+      await assert.rejects(downloadFromMirrorToFile(1, destination, {}, deps));
+      down = false;
+      assert.equal((await downloadFromMirrorToFile(2, destination, {}, deps)).mirror, "recovering.test");
+    }));
+
+  it("asks a mirror last once it misses several maps in a row", () =>
+    withDestination(async (destination) => {
+      let misses = 0;
+      const deps = {
+        mirrors: ["https://empty.test/{id}", "https://full.test/{id}"],
+        fetch: async (input: unknown) => {
+          if (String(input).includes("full.test")) return new Response(archive);
+          misses++;
+          return new Response("", { status: 404 });
+        },
+      };
+      for (let id = 1; id <= 12; id++) await downloadFromMirrorToFile(id, destination, {}, deps);
+      assert.equal(misses, 5);
+    }));
+
+  it("gives up on a mirror that stops sending data", () =>
+    withDestination(async (destination) => {
+      const result = await downloadFromMirrorToFile(1, destination, {}, {
+        mirrors: ["https://silent.test/{id}", "https://stalled.test/{id}", "https://working.test/{id}"],
+        idleTimeoutMs: 30,
+        fetch: async (input, init) => {
+          const signal = init!.signal!;
+          if (String(input).includes("silent.test")) {
+            return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+          }
+          if (String(input).includes("stalled.test")) {
+            return new Response(new ReadableStream({
+              start(controller) {
+                controller.enqueue(archive.subarray(0, 20));
+                signal.addEventListener("abort", () => controller.error(signal.reason));
+              },
+            }));
+          }
+          return new Response(archive);
+        },
+      });
+      assert.equal(result.mirror, "working.test");
+      assert.deepEqual(await fs.readFile(destination), archive);
+    }));
+
+  it("does not hold up the batch for a long rate limit, and respects it", () =>
+    withDestination(async (destination) => {
+      let now = 0;
+      let limitedCalls = 0;
+      const deps = {
+        mirrors: ["https://hourly.test/{id}", "https://lacking.test/{id}"],
+        now: () => now,
+        wait: async () => assert.fail("an hour is too long to wait"),
+        fetch: async (input: unknown) => {
+          if (String(input).includes("lacking.test")) return new Response("", { status: 404 });
+          limitedCalls++;
+          return new Response("", { status: 429, headers: { "retry-after": "3600" } });
+        },
+      };
+      await assert.rejects(downloadFromMirrorToFile(1, destination, {}, deps), /hourly\.test is rate limited, retry in 60 min/);
+      now += 10 * 60_000;
+      await assert.rejects(downloadFromMirrorToFile(2, destination, {}, deps), /retry in 50 min/);
+      assert.equal(limitedCalls, 1);
+    }));
+
+  it("does not wait for a mirror that refuses us", () =>
+    withDestination(async (destination) => {
+      let calls = 0;
+      const deps = {
+        mirrors: ["https://refusing.test/{id}"],
+        wait: async () => assert.fail("a refusal is not a rate limit"),
+        fetch: async () => { calls++; return new Response("", { status: 403 }); },
+      };
+      await assert.rejects(downloadFromMirrorToFile(1, destination, {}, deps), /403/);
+      await assert.rejects(downloadFromMirrorToFile(2, destination, {}, deps), /refusing/);
+      assert.equal(calls, 1);
+    }));
 });

@@ -1550,6 +1550,12 @@ input[type="checkbox"]:disabled {
   gap: 8px 20px;
 }
 
+.parallel-setting {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .folder-location {
   margin: 0;
   color: var(--text-dim);
